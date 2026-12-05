@@ -1299,10 +1299,7 @@ mod tests {
         ]);
         let a = availability_from(&series, false);
         assert_eq!(a.state, AvailabilityState::Available);
-        assert_eq!(
-            a.headline,
-            "In the library, 15 of 20 episodes downloaded"
-        );
+        assert_eq!(a.headline, "In the library, 15 of 20 episodes downloaded");
         assert_eq!(
             a.detail.as_deref(),
             Some("S1 complete, S2 5/10, S3 not monitored")

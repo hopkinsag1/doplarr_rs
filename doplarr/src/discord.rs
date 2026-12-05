@@ -109,10 +109,8 @@ pub fn availability_command<T: AsRef<str>>(media_kinds: impl IntoIterator<Item =
     );
     for kind in media_kinds {
         let description = format!("Check the library for {}", kind.as_ref());
-        command = command.option(
-            SubCommandBuilder::new(kind.as_ref(), description)
-                .option(query.clone()),
-        )
+        command =
+            command.option(SubCommandBuilder::new(kind.as_ref(), description).option(query.clone()))
     }
     command.build()
 }
