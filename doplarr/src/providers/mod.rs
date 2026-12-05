@@ -169,6 +169,42 @@ impl RequestDetails {
     }
 }
 
+/// Where a title stands in the library, as told to a user who only asked
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvailabilityState {
+    /// At least part of it is on disk
+    Available,
+    /// A download is in progress
+    Downloading,
+    /// The backend knows the title, but nothing has been downloaded yet
+    Requested,
+    /// The backend does not know the title
+    NotInLibrary,
+}
+
+/// The answer to "is this in the library". Safe to show to any user: backends
+/// must never put paths, sizes, release groups, indexers, download clients or
+/// download error text in here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Availability {
+    pub state: AvailabilityState,
+    /// One short line, e.g. "Already available (Bluray-1080p)"
+    pub headline: String,
+    /// An optional second block, e.g. a season by season summary
+    pub detail: Option<String>,
+}
+
+impl Availability {
+    /// The answer for a search result the backend has no library record for
+    pub fn not_in_library() -> Self {
+        Self {
+            state: AvailabilityState::NotInLibrary,
+            headline: "Not in the library".to_string(),
+            detail: None,
+        }
+    }
+}
+
 // Trait that all media types must implement
 pub trait MediaItem: Send + Sync + Debug {
     fn to_dropdown(&self) -> DropdownOption;
@@ -202,6 +238,14 @@ pub trait MediaBackend: Send + Sync {
     /// whose lookup fails, falls back to the generic message.
     async fn early_stop_message(&self, _media: &dyn MediaItem) -> String {
         EARLY_STOP_MESSAGE.to_string()
+    }
+
+    /// Say whether a search result is in the library, without requesting anything
+    ///
+    /// Only the Radarr and Sonarr backends answer. The default is for the others.
+    async fn availability(&self, _media: &dyn MediaItem) -> Result<Availability> {
+        let message = "Availability checks are not supported for this media type.";
+        Err(UserFacingError(message.to_string()).into())
     }
 
     /// Return the media display info

@@ -352,6 +352,101 @@ fn format_seasons(nums: &[i32]) -> String {
     }
 }
 
+/// One season as a short phrase, e.g. "S2 5/10". Season 0 reads "Specials".
+///
+/// Only counts and the monitored flag are used, never sizes or release groups.
+fn season_line(season: &SeasonResource) -> String {
+    let number = season.season_number.unwrap_or(0);
+    let label = if number == 0 {
+        "Specials".to_string()
+    } else {
+        format!("S{number}")
+    };
+    let stats = season.statistics.as_deref();
+    let files = stats.and_then(|s| s.episode_file_count).unwrap_or(0);
+    let total = stats.and_then(|s| s.episode_count).unwrap_or(0);
+
+    if files > 0 && files >= total {
+        format!("{label} complete")
+    } else if files > 0 {
+        format!("{label} {files}/{total}")
+    } else if !season.monitored.unwrap_or(false) {
+        format!("{label} not monitored")
+    } else if total == 0 {
+        format!("{label} not aired yet")
+    } else {
+        format!("{label} 0/{total}")
+    }
+}
+
+/// What a user may be told about a series Sonarr already knows
+///
+/// Specials are left out of the counts and the season line unless
+/// `allow_specials` is on, matching what `/request` offers.
+fn availability_from(series: &SeriesResource, allow_specials: bool) -> Availability {
+    let mut seasons: Vec<&SeasonResource> = match &series.seasons {
+        Some(Some(seasons)) => seasons
+            .iter()
+            .filter(|s| allow_specials || s.season_number.unwrap_or(0) != 0)
+            .collect(),
+        _ => Vec::new(),
+    };
+    seasons.sort_by_key(|s| s.season_number.unwrap_or(0));
+
+    let (files, total) = if seasons.is_empty() {
+        // No season list to add up, so fall back to the series totals
+        let stats = series.statistics.as_deref();
+        (
+            stats.and_then(|s| s.episode_file_count).unwrap_or(0),
+            stats.and_then(|s| s.episode_count).unwrap_or(0),
+        )
+    } else {
+        seasons.iter().fold((0, 0), |(files, total), season| {
+            let stats = season.statistics.as_deref();
+            (
+                files + stats.and_then(|s| s.episode_file_count).unwrap_or(0),
+                total + stats.and_then(|s| s.episode_count).unwrap_or(0),
+            )
+        })
+    };
+
+    let detail = (!seasons.is_empty()).then(|| {
+        seasons
+            .iter()
+            .map(|season| season_line(season))
+            .collect::<Vec<_>>()
+            .join(", ")
+    });
+
+    let (state, headline) = if files > 0 && files >= total {
+        (
+            AvailabilityState::Available,
+            "In the library, all episodes downloaded".to_string(),
+        )
+    } else if files > 0 {
+        (
+            AvailabilityState::Available,
+            format!("In the library, {files} of {total} episodes downloaded"),
+        )
+    } else if seasons.iter().any(|s| s.monitored.unwrap_or(false)) {
+        (
+            AvailabilityState::Requested,
+            "In the library, nothing downloaded yet".to_string(),
+        )
+    } else {
+        (
+            AvailabilityState::Requested,
+            "In the library, but not monitored - nothing will be downloaded".to_string(),
+        )
+    };
+
+    Availability {
+        state,
+        headline,
+        detail,
+    }
+}
+
 mod field_keys {
     pub const ROOT_FOLDER: &str = "sonarr:root_folder";
     pub const SERIES_TYPE: &str = "sonarr:series_type";
@@ -578,6 +673,25 @@ impl MediaBackend for Sonarr {
         // Otherwise, allow the request to proceed
         // Users can select individual unmonitored seasons to add
         false
+    }
+
+    async fn availability(&self, media: &dyn MediaItem) -> Result<Availability> {
+        let media = media
+            .as_any()
+            .downcast_ref::<SeriesResource>()
+            .context("Invalid media type for Sonarr")?;
+
+        // A search result with no library id is only metadata
+        let Some(id) = media.id.filter(|id| *id > 0) else {
+            return Ok(Availability::not_in_library());
+        };
+
+        // The library record carries the episode counts the lookup result lacks
+        let series = api_v3_series_id_get(&self.config, id, None)
+            .await
+            .map_err(|e| api_error(e, "Failed to get series status from Sonarr"))?;
+
+        Ok(availability_from(&series, self.allow_specials))
     }
 
     fn display_info(&self, media: &dyn MediaItem) -> MediaDisplayInfo {
@@ -905,6 +1019,7 @@ impl MediaBackend for Sonarr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sonarr_api::models::{SeasonStatisticsResource, SeriesStatisticsResource};
 
     fn detail(
         metadata: &str,
@@ -1139,5 +1254,139 @@ mod tests {
         // allow_all_seasons is false, so options are seasons 1 then 2 in order.
         assert_eq!(descs[0].as_deref(), Some("Already monitored"));
         assert_eq!(descs[1], None);
+    }
+
+    /// A season with the given number, monitored flag and episode counts.
+    fn counted_season(number: i32, monitored: bool, files: i32, episodes: i32) -> SeasonResource {
+        SeasonResource {
+            season_number: Some(number),
+            monitored: Some(monitored),
+            statistics: Some(Box::new(SeasonStatisticsResource {
+                episode_file_count: Some(files),
+                episode_count: Some(episodes),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn library_series(seasons: Vec<SeasonResource>) -> SeriesResource {
+        SeriesResource {
+            id: Some(7),
+            seasons: Some(Some(seasons)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn availability_for_a_complete_series() {
+        let series = library_series(vec![
+            counted_season(1, true, 10, 10),
+            counted_season(2, true, 8, 8),
+        ]);
+        let a = availability_from(&series, false);
+        assert_eq!(a.state, AvailabilityState::Available);
+        assert_eq!(a.headline, "In the library, all episodes downloaded");
+        assert_eq!(a.detail.as_deref(), Some("S1 complete, S2 complete"));
+    }
+
+    #[test]
+    fn availability_for_a_partly_downloaded_series() {
+        let series = library_series(vec![
+            counted_season(3, false, 0, 0),
+            counted_season(2, true, 5, 10),
+            counted_season(1, true, 10, 10),
+        ]);
+        let a = availability_from(&series, false);
+        assert_eq!(a.state, AvailabilityState::Available);
+        assert_eq!(
+            a.headline,
+            "In the library, 15 of 20 episodes downloaded"
+        );
+        assert_eq!(
+            a.detail.as_deref(),
+            Some("S1 complete, S2 5/10, S3 not monitored")
+        );
+    }
+
+    #[test]
+    fn availability_for_a_series_with_nothing_downloaded() {
+        let series = library_series(vec![
+            counted_season(1, true, 0, 10),
+            counted_season(2, true, 0, 0),
+        ]);
+        let a = availability_from(&series, false);
+        assert_eq!(a.state, AvailabilityState::Requested);
+        assert_eq!(a.headline, "In the library, nothing downloaded yet");
+        assert_eq!(a.detail.as_deref(), Some("S1 0/10, S2 not aired yet"));
+    }
+
+    #[test]
+    fn availability_for_an_unmonitored_series() {
+        let series = library_series(vec![counted_season(1, false, 0, 0)]);
+        let a = availability_from(&series, false);
+        assert_eq!(a.state, AvailabilityState::Requested);
+        assert!(a.headline.contains("not monitored"));
+    }
+
+    #[test]
+    fn availability_hides_specials_unless_allowed() {
+        let series = library_series(vec![
+            counted_season(0, true, 2, 4),
+            counted_season(1, true, 10, 10),
+        ]);
+
+        let hidden = availability_from(&series, false);
+        assert_eq!(hidden.detail.as_deref(), Some("S1 complete"));
+        assert_eq!(hidden.headline, "In the library, all episodes downloaded");
+
+        let shown = availability_from(&series, true);
+        assert_eq!(shown.detail.as_deref(), Some("Specials 2/4, S1 complete"));
+        assert_eq!(
+            shown.headline,
+            "In the library, 12 of 14 episodes downloaded"
+        );
+    }
+
+    #[test]
+    fn availability_with_only_hidden_specials_uses_series_totals() {
+        let mut series = library_series(vec![counted_season(0, true, 1, 1)]);
+        series.statistics = Some(Box::new(SeriesStatisticsResource {
+            episode_file_count: Some(3),
+            episode_count: Some(6),
+            ..Default::default()
+        }));
+        let a = availability_from(&series, false);
+        assert_eq!(a.state, AvailabilityState::Available);
+        assert_eq!(a.headline, "In the library, 3 of 6 episodes downloaded");
+        assert_eq!(a.detail, None);
+    }
+
+    #[test]
+    fn availability_for_a_series_not_in_the_library() {
+        let a = Availability::not_in_library();
+        assert_eq!(a.state, AvailabilityState::NotInLibrary);
+        assert_eq!(a.detail, None);
+    }
+
+    #[test]
+    fn availability_never_shows_paths_sizes_or_release_groups() {
+        let mut season = counted_season(1, true, 4, 10);
+        season.statistics = Some(Box::new(SeasonStatisticsResource {
+            episode_file_count: Some(4),
+            episode_count: Some(10),
+            size_on_disk: Some(123_456_789_000),
+            release_groups: Some(Some(vec!["ExampleGroup".to_string()])),
+            ..Default::default()
+        }));
+        let mut series = library_series(vec![season]);
+        series.path = Some(Some("/data/tv/private-folder".to_string()));
+        series.root_folder_path = Some(Some("/data/tv".to_string()));
+
+        let a = availability_from(&series, false);
+        let shown = format!("{} {}", a.headline, a.detail.unwrap_or_default());
+        for secret in ["/data", "private-folder", "ExampleGroup", "123456789"] {
+            assert!(!shown.contains(secret), "leaked {secret}: {shown}");
+        }
     }
 }

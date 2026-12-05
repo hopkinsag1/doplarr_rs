@@ -31,6 +31,13 @@ log_level = "info"
 # Note: Requires "Send Messages" permission in Discord when enabled
 public_followup = true
 
+# Add a /available command (default: false)
+# /available <media> searches like /request, then tells the user, privately,
+# whether the title is in the library, downloading or not there. It never
+# requests anything and never shows paths, sizes or download details.
+# Only Radarr and Sonarr backends get it. Each user can use it once every 10 seconds.
+allow_availability = false
+
 # ==============================================================================
 # BACKENDS
 # ==============================================================================

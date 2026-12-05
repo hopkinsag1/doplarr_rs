@@ -84,6 +84,62 @@ fn distinct_media_types(backends: &[Backend]) -> anyhow::Result<HashSet<&str>> {
     Ok(media_types)
 }
 
+/// Media commands that can answer `/available`: only Radarr and Sonarr backends do
+fn availability_media_types(backends: &[Backend]) -> Vec<&str> {
+    backends
+        .iter()
+        .filter(|b| {
+            matches!(
+                b.config,
+                BackendConfig::Radarr { .. } | BackendConfig::Sonarr { .. }
+            )
+        })
+        .flat_map(|b| b.media.iter().map(String::as_str))
+        .collect()
+}
+
+/// Smallest gap allowed between two `/available` calls from one user
+const AVAILABILITY_COOLDOWN: Duration = Duration::from_secs(10);
+
+/// How many users to remember before stale entries are dropped
+const COOLDOWN_PRUNE_SIZE: usize = 64;
+
+/// Remembers when each user last ran a command, so quick repeats can be refused
+///
+/// An entry only matters for one window, so stale ones are dropped whenever the
+/// map grows past `COOLDOWN_PRUNE_SIZE`. It never holds more than the users seen
+/// in one window, plus that margin.
+struct Cooldown {
+    window: Duration,
+    last_use: HashMap<u64, Instant>,
+}
+
+impl Cooldown {
+    fn new(window: Duration) -> Self {
+        Self {
+            window,
+            last_use: HashMap::new(),
+        }
+    }
+
+    /// Records a use and returns `None`, or returns how long the user must still wait
+    fn check(&mut self, user: u64, now: Instant) -> Option<Duration> {
+        if self.last_use.len() >= COOLDOWN_PRUNE_SIZE {
+            let window = self.window;
+            self.last_use
+                .retain(|_, last| now.duration_since(*last) < window);
+        }
+        if let Some(last) = self.last_use.get(&user) {
+            let elapsed = now.duration_since(*last);
+            if elapsed < self.window {
+                return Some(self.window - elapsed);
+            }
+        }
+        self.last_use.insert(user, now);
+        None
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Parse command line args to get path to config file
@@ -167,7 +223,17 @@ async fn main() -> anyhow::Result<()> {
 
     // Build the list of media types we'll register commands for
     info!("Available backends: {:?}", media_types);
-    let command = discord::commands(media_types.iter().copied());
+    let allow_availability = config.allow_availability.unwrap_or(false);
+    let availability_kinds = if allow_availability {
+        availability_media_types(&config.backends)
+    } else {
+        Vec::new()
+    };
+    if allow_availability && availability_kinds.is_empty() {
+        warn!("allow_availability is on, but no Radarr or Sonarr backend is configured");
+    }
+    let commands = discord::registered_commands(media_types.iter().copied(), availability_kinds);
+    let mut availability_cooldown = Cooldown::new(AVAILABILITY_COOLDOWN);
 
     // Cache interactions
     let cache = DefaultInMemoryCache::builder()
@@ -238,7 +304,7 @@ async fn main() -> anyhow::Result<()> {
                 info!(guild_id = %guild_id, "Registering commands to guild");
                 if let Err(e) = discord_http
                     .interaction(application_id)
-                    .set_guild_commands(guild_id, std::slice::from_ref(&command))
+                    .set_guild_commands(guild_id, &commands)
                     .await
                 {
                     error!(error = %e, guild_id = %guild_id, "Failed to register commands to guild");
@@ -251,8 +317,10 @@ async fn main() -> anyhow::Result<()> {
                         debug!(data = ?command_data, "Got application command");
                         // New interaction
                         // We now dispatch on the "name" of the interaction which selects the media kind, called with the query string
-                        let (media_kind, query) = if command_data.name
-                            == discord::TOP_LEVEL_COMMAND_NAME
+                        let is_request = command_data.name == discord::TOP_LEVEL_COMMAND_NAME;
+                        let is_availability = allow_availability
+                            && command_data.name == discord::AVAILABLE_COMMAND_NAME;
+                        let (media_kind, query) = if (is_request || is_availability)
                             && let Some(subcommand) = command_data.options.first()
                             && let CommandOptionValue::SubCommand(x) = &subcommand.value
                             && let Some(option) = x.first()
@@ -271,6 +339,37 @@ async fn main() -> anyhow::Result<()> {
                             guild_id = ?interaction.guild_id,
                             "Got search request"
                         );
+
+                        // Refuse quick repeats of /available. The map is only touched
+                        // here, on the event loop, so it needs no lock
+                        if is_availability
+                            && let Some(user) = interaction.author_id()
+                            && let Some(wait) =
+                                availability_cooldown.check(user.get(), Instant::now())
+                        {
+                            debug!(user_id = %user, "Availability check refused by cooldown");
+                            let discord_http = Arc::clone(&discord_http);
+                            let token = interaction.token.clone();
+                            let interaction_id = interaction.id;
+                            tokio::spawn(async move {
+                                let message = format!(
+                                    "Please wait {} seconds before asking again.",
+                                    wait.as_secs() + 1
+                                );
+                                if let Err(e) = discord::send_ephemeral_text(
+                                    &discord_http,
+                                    application_id,
+                                    interaction_id,
+                                    &token,
+                                    &message,
+                                )
+                                .await
+                                {
+                                    warn!(error = %e, "Failed to send cooldown message");
+                                }
+                            });
+                            continue;
+                        }
 
                         // Create the channel that we'll push data through
                         let (tx, rx) = mpsc::channel(1);
@@ -318,12 +417,20 @@ async fn main() -> anyhow::Result<()> {
 
                                 // Run the flow in its own task so a panic is contained here
                                 // instead of silently killing the interaction
-                                let result = match tokio::spawn(discord::run_interaction(
-                                    start,
-                                    discord_http.clone(),
-                                    backend,
-                                    public_followup,
-                                ))
+                                let flow_http = discord_http.clone();
+                                let result = match tokio::spawn(async move {
+                                    if is_availability {
+                                        discord::run_availability(start, flow_http, backend).await
+                                    } else {
+                                        discord::run_interaction(
+                                            start,
+                                            flow_http,
+                                            backend,
+                                            public_followup,
+                                        )
+                                        .await
+                                    }
+                                })
                                 .await
                                 {
                                     Ok(result) => result,
@@ -675,6 +782,53 @@ mod tests {
                 "{backend}"
             );
         }
+    }
+
+    fn radarr_backend(media: &[&str]) -> Backend {
+        Backend {
+            media: media.iter().map(|s| s.to_string()).collect(),
+            config: BackendConfig::Radarr {
+                url: "http://localhost".to_string(),
+                api_key: "key".to_string(),
+                monitor_type: None,
+                quality_profile: None,
+                rootfolder: None,
+                minimum_availability: None,
+            },
+        }
+    }
+
+    #[test]
+    fn availability_is_offered_only_for_radarr_and_sonarr() {
+        let backends = [radarr_backend(&["movie", "film"]), backend(&["sport"])];
+        assert_eq!(availability_media_types(&backends), ["movie", "film"]);
+        assert!(availability_media_types(&[backend(&["sport"])]).is_empty());
+    }
+
+    #[test]
+    fn cooldown_refuses_a_quick_repeat_from_the_same_user() {
+        let mut cooldown = Cooldown::new(Duration::from_secs(10));
+        let start = Instant::now();
+        assert_eq!(cooldown.check(1, start), None);
+        assert_eq!(
+            cooldown.check(1, start + Duration::from_secs(4)),
+            Some(Duration::from_secs(6))
+        );
+        // Another user is not affected, and the first can go again after the window
+        assert_eq!(cooldown.check(2, start + Duration::from_secs(4)), None);
+        assert_eq!(cooldown.check(1, start + Duration::from_secs(10)), None);
+    }
+
+    #[test]
+    fn cooldown_forgets_stale_users() {
+        let mut cooldown = Cooldown::new(Duration::from_secs(10));
+        let start = Instant::now();
+        for user in 0..1000 {
+            cooldown.check(user, start);
+        }
+        // Everything is stale a window later, so the next call prunes the lot
+        cooldown.check(5000, start + Duration::from_secs(60));
+        assert!(cooldown.last_use.len() < 10);
     }
 
     fn backend(media: &[&str]) -> Backend {

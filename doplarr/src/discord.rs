@@ -1,6 +1,6 @@
 use crate::providers::{
-    ALL_SEASONS_ID, DropdownOption, EmbedData, FieldType, MediaBackend, MediaDisplayInfo,
-    RequestDetails, SelectableId, SuccessMessage,
+    ALL_SEASONS_ID, Availability, DropdownOption, EmbedData, FieldType, MediaBackend,
+    MediaDisplayInfo, RequestDetails, SelectableId, SuccessMessage,
 };
 use anyhow::Context;
 use std::{sync::Arc, time::Duration};
@@ -34,6 +34,7 @@ use twilight_util::builder::{
 use uuid::Uuid;
 
 pub const TOP_LEVEL_COMMAND_NAME: &str = "request";
+pub const AVAILABLE_COMMAND_NAME: &str = "available";
 pub const QUERY_COMMAND_NAME: &str = "query";
 pub const TIMEOUT_MESSAGE: &str = "Interaction timed out, please try again";
 pub const EARLY_STOP_MESSAGE: &str = "Already requested - nothing more to add";
@@ -96,6 +97,39 @@ pub fn commands<T: AsRef<str>>(media_kinds: impl IntoIterator<Item = T>) -> Comm
         )
     }
     request_command.build()
+}
+
+/// Build the `/available` command, with one subcommand per media kind
+pub fn availability_command<T: AsRef<str>>(media_kinds: impl IntoIterator<Item = T>) -> Command {
+    let query = StringBuilder::new(QUERY_COMMAND_NAME, "search query").required(true);
+    let mut command = CommandBuilder::new(
+        AVAILABLE_COMMAND_NAME,
+        "Check if media is in the library",
+        CommandType::ChatInput,
+    );
+    for kind in media_kinds {
+        let description = format!("Check the library for {}", kind.as_ref());
+        command = command.option(
+            SubCommandBuilder::new(kind.as_ref(), description)
+                .option(query.clone()),
+        )
+    }
+    command.build()
+}
+
+/// Every command to register with Discord. `/available` is only included when
+/// at least one media kind supports it, so a config without the setting registers
+/// exactly what it always did.
+pub fn registered_commands<T: AsRef<str>, U: AsRef<str>>(
+    request_kinds: impl IntoIterator<Item = T>,
+    availability_kinds: impl IntoIterator<Item = U>,
+) -> Vec<Command> {
+    let mut all = vec![commands(request_kinds)];
+    let availability_kinds: Vec<U> = availability_kinds.into_iter().collect();
+    if !availability_kinds.is_empty() {
+        all.push(availability_command(availability_kinds));
+    }
+    all
 }
 
 /// Updates an existing interaction with a new component (ephemeral and supporting V2 components)
@@ -174,6 +208,32 @@ pub async fn send_thinking(
                 kind: InteractionResponseType::DeferredChannelMessageWithSource,
                 data: Some(InteractionResponseData {
                     flags: Some(MessageFlags::IS_COMPONENTS_V2 | MessageFlags::EPHEMERAL),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+/// Replies to an interaction with a short private message
+pub async fn send_ephemeral_text(
+    client: &Arc<HttpClient>,
+    application_id: Id<ApplicationMarker>,
+    interaction_id: Id<InteractionMarker>,
+    interaction_token: &str,
+    content: &str,
+) -> anyhow::Result<()> {
+    client
+        .interaction(application_id)
+        .create_response(
+            interaction_id,
+            interaction_token,
+            &InteractionResponse {
+                kind: InteractionResponseType::ChannelMessageWithSource,
+                data: Some(InteractionResponseData {
+                    content: Some(content.to_string()),
+                    flags: Some(MessageFlags::EPHEMERAL),
                     ..Default::default()
                 }),
             },
@@ -920,9 +980,147 @@ pub async fn run_interaction(
     Ok(())
 }
 
+/// The private reply to `/available`: the title, then what the library says
+///
+/// Built only from the display info and the [`Availability`], which backends keep
+/// free of paths, sizes and download details.
+fn availability_message(display_info: &MediaDisplayInfo, availability: &Availability) -> String {
+    let mut text = format!("# {}", escape_markdown(&display_info.title));
+    if let Some(subtitle) = &display_info.subtitle {
+        text.push_str(&format!("\n-# {}", escape_markdown(subtitle)));
+    }
+    text.push_str(&format!("\n**{}**", availability.headline));
+    if let Some(detail) = &availability.detail {
+        text.push_str(&format!("\n{detail}"));
+    }
+    truncate_text(&text)
+}
+
+/// The coroutine behind `/available`: search, pick a result, say if it is in the library
+///
+/// Shares its shape with [`run_interaction`] but never requests anything.
+#[tracing::instrument(
+    name = "availability",
+    skip_all,
+    fields(uuid = %start.uuid, user_id = %start.user_id, media = %start.media),
+)]
+pub async fn run_availability(
+    start: InteractionStart,
+    discord_http: Arc<HttpClient>,
+    backend: Arc<dyn MediaBackend>,
+) -> anyhow::Result<()> {
+    let InteractionStart {
+        uuid,
+        mut rx,
+        query,
+        interaction_id,
+        application_id,
+        token,
+        ..
+    } = start;
+
+    info!(query = %query, "Starting availability check");
+
+    send_thinking(&discord_http, application_id, interaction_id, &token)
+        .await
+        .context(InteractionNotAcknowledged)?;
+
+    let mut results = backend.search(&query).await?;
+    info!(count = results.len(), "Search completed");
+
+    if results.is_empty() {
+        update_string_message("No results", &discord_http, application_id, &token).await?;
+        return Ok(());
+    }
+
+    results.truncate(MAX_DROPDOWN_OPTIONS);
+    let dropdown_options = backend.to_dropdown_options(results.as_slice());
+    update_search_results_component(
+        uuid,
+        dropdown_options,
+        &discord_http,
+        application_id,
+        &token,
+    )
+    .await?;
+
+    let next = match timeout(INTERACTION_TIMEOUT_DURATION, rx.recv()).await {
+        Ok(Some(val)) => val,
+        Ok(None) | Err(_) => {
+            info!("User abandoned the availability check at search result selection");
+            update_timeout(&discord_http, application_id, &token).await?;
+            return Ok(());
+        }
+    };
+
+    let selection_idx: usize = next
+        .data
+        .values
+        .first()
+        .and_then(|v| v.parse().ok())
+        .filter(|idx| *idx < results.len())
+        .context("Search result selection didn't map to a valid result")?;
+    let selection = results.remove(selection_idx);
+
+    // The lookup can outlast Discord's three second window, so acknowledge the
+    // dropdown first and then edit the original message
+    ack_component_interaction(
+        &discord_http,
+        application_id,
+        next.interaction_id,
+        &next.token,
+    )
+    .await?;
+
+    let display_info = backend.display_info(&*selection);
+    let availability = backend.availability(&*selection).await?;
+    info!(state = ?availability.state, "Availability checked");
+
+    let message = availability_message(&display_info, &availability);
+    update_string_message(&message, &discord_http, application_id, &token).await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::AvailabilityState;
+
+    fn command_names(commands: &[Command]) -> Vec<&str> {
+        commands.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    #[test]
+    fn availability_command_is_not_registered_without_media_kinds() {
+        let commands = registered_commands(["movie", "series"], Vec::<&str>::new());
+        assert_eq!(command_names(&commands), ["request"]);
+    }
+
+    #[test]
+    fn availability_command_is_registered_beside_request() {
+        let commands = registered_commands(["movie", "series"], ["movie"]);
+        assert_eq!(command_names(&commands), ["request", "available"]);
+    }
+
+    #[test]
+    fn availability_message_shows_title_headline_and_detail() {
+        let display_info = MediaDisplayInfo {
+            title: "The_Matrix".to_string(),
+            subtitle: Some("1999".to_string()),
+            description: Some("An overview that must not be repeated".to_string()),
+            thumbnail_url: None,
+        };
+        let availability = Availability {
+            state: AvailabilityState::Available,
+            headline: "In the library, 15 of 20 episodes downloaded".to_string(),
+            detail: Some("S1 complete, S2 5/10".to_string()),
+        };
+        assert_eq!(
+            availability_message(&display_info, &availability),
+            "# The\\_Matrix\n-# 1999\n**In the library, 15 of 20 episodes downloaded**\n\
+             S1 complete, S2 5/10"
+        );
+    }
 
     #[test]
     fn truncate_chars_counts_characters_not_bytes() {

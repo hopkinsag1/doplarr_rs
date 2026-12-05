@@ -459,6 +459,42 @@ fn describe_status(movie: &MovieResource, queue: &[QueueResource]) -> String {
     }
 }
 
+/// Copies only the queue fields that are safe to show to any user
+///
+/// The full record carries the download client, indexer, output path, release
+/// title and Radarr's error text. None of that may reach a reply, so the copy
+/// is built from an allow list rather than by blanking what we know about.
+fn public_queue(queue: &[QueueResource]) -> Vec<QueueResource> {
+    queue
+        .iter()
+        .map(|item| QueueResource {
+            status: item.status,
+            tracked_download_status: item.tracked_download_status,
+            tracked_download_state: item.tracked_download_state,
+            size: item.size,
+            sizeleft: item.sizeleft,
+            timeleft: item.timeleft.clone(),
+            ..QueueResource::new()
+        })
+        .collect()
+}
+
+/// What a user may be told about a movie Radarr already knows
+fn availability_from(movie: &MovieResource, queue: &[QueueResource]) -> Availability {
+    let state = if movie.has_file.flatten().unwrap_or(false) {
+        AvailabilityState::Available
+    } else if !queue.is_empty() {
+        AvailabilityState::Downloading
+    } else {
+        AvailabilityState::Requested
+    };
+    Availability {
+        state,
+        headline: describe_status(movie, &public_queue(queue)),
+        detail: None,
+    }
+}
+
 /// The quality name of the movie file currently on disk, e.g. "Bluray-1080p"
 fn file_quality(movie: &MovieResource) -> Option<String> {
     movie
@@ -680,6 +716,27 @@ impl MediaBackend for Radarr {
             "Resolved movie status"
         );
         status
+    }
+
+    async fn availability(&self, media: &dyn MediaItem) -> Result<Availability> {
+        let media = media
+            .as_any()
+            .downcast_ref::<MovieResource>()
+            .context("Invalid media type for Radarr")?;
+
+        // A search result with no library id is only metadata
+        let Some(id) = media.id.filter(|id| *id > 0) else {
+            return Ok(Availability::not_in_library());
+        };
+
+        let (movie, queue) = tokio::join!(
+            api_v3_movie_id_get(&self.config, id),
+            api_v3_queue_details_get(&self.config, Some(id), Some(false)),
+        );
+        let movie = movie.map_err(|e| api_error(e, "Failed to get movie status from Radarr"))?;
+        let queue = queue.map_err(|e| api_error(e, "Failed to get queue status from Radarr"))?;
+
+        Ok(availability_from(&movie, &queue))
     }
 
     fn display_info(&self, media: &dyn MediaItem) -> MediaDisplayInfo {
@@ -1064,5 +1121,101 @@ mod tests {
             ..queue_item()
         };
         assert_eq!(describe_status(&library_movie(), &[item]), "Downloading");
+    }
+
+    #[test]
+    fn availability_for_a_movie_on_disk() {
+        let movie = MovieResource {
+            has_file: Some(Some(true)),
+            movie_file: Some(movie_file("Bluray-1080p")),
+            ..library_movie()
+        };
+        let a = availability_from(&movie, &[]);
+        assert_eq!(a.state, AvailabilityState::Available);
+        assert_eq!(a.headline, "Already available (Bluray-1080p)");
+    }
+
+    #[test]
+    fn availability_for_a_download_in_progress() {
+        let a = availability_from(&library_movie(), &[queue_item()]);
+        assert_eq!(a.state, AvailabilityState::Downloading);
+        assert_eq!(a.headline, "Downloading - 47%");
+    }
+
+    #[test]
+    fn availability_for_a_wanted_movie() {
+        let a = availability_from(&library_movie(), &[]);
+        assert_eq!(a.state, AvailabilityState::Requested);
+        assert!(a.headline.starts_with("Waiting to be available"));
+    }
+
+    #[test]
+    fn availability_for_an_unmonitored_movie() {
+        let movie = MovieResource {
+            monitored: Some(false),
+            ..library_movie()
+        };
+        let a = availability_from(&movie, &[]);
+        assert_eq!(a.state, AvailabilityState::Requested);
+        assert!(a.headline.contains("not monitored"));
+    }
+
+    #[test]
+    fn availability_for_an_unreleased_movie() {
+        let movie = MovieResource {
+            is_available: Some(false),
+            digital_release: Some(Some("2027-03-05T00:00:00Z".to_string())),
+            ..library_movie()
+        };
+        let a = availability_from(&movie, &[]);
+        assert_eq!(a.state, AvailabilityState::Requested);
+        assert!(a.headline.contains("expected 2027-03-05"));
+    }
+
+    #[test]
+    fn availability_for_a_title_not_in_the_library() {
+        let a = Availability::not_in_library();
+        assert_eq!(a.state, AvailabilityState::NotInLibrary);
+        assert_eq!(a.headline, "Not in the library");
+    }
+
+    #[test]
+    fn availability_never_shows_queue_or_file_internals() {
+        let secrets = [
+            "/data/downloads/private-folder",
+            "ExampleIndexer",
+            "ExampleDownloadClient",
+            "ExampleGroup",
+            "stalled with no connections",
+            "Some.Release.Name.2160p-ExampleGroup",
+        ];
+        let error = "The download is stalled with no connections";
+        let item = QueueResource {
+            status: Some(QueueStatus::Warning),
+            tracked_download_status: Some(TrackedDownloadStatus::Warning),
+            title: Some(Some("Some.Release.Name.2160p-ExampleGroup".to_string())),
+            error_message: Some(Some(error.to_string())),
+            download_client: Some(Some("ExampleDownloadClient".to_string())),
+            indexer: Some(Some("ExampleIndexer".to_string())),
+            output_path: Some(Some("/data/downloads/private-folder".to_string())),
+            download_id: Some(Some("ExampleGroup".to_string())),
+            ..queue_item()
+        };
+        let a = availability_from(&library_movie(), &[item.clone()]);
+        assert_eq!(a.state, AvailabilityState::Downloading);
+        let shown = format!("{} {}", a.headline, a.detail.unwrap_or_default());
+        for secret in secrets {
+            assert!(!shown.contains(secret), "leaked {secret}: {shown}");
+        }
+
+        // The import states add the error text too
+        let importing = QueueResource {
+            tracked_download_state: Some(TrackedDownloadState::ImportBlocked),
+            ..item
+        };
+        let a = availability_from(&library_movie(), &[importing]);
+        for secret in secrets {
+            assert!(!a.headline.contains(secret), "leaked {secret}");
+        }
     }
 }

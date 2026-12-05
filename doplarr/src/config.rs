@@ -8,6 +8,9 @@ use std::fs;
 pub struct Config {
     pub log_level: Option<String>,
     pub public_followup: Option<bool>,
+    /// Add the `/available` command, which says whether a title is in the library
+    /// without requesting it (default: false)
+    pub allow_availability: Option<bool>,
     pub discord_token: String,
     pub backends: Vec<Backend>,
 }
@@ -383,6 +386,7 @@ mod tests {
             }],
             log_level: None,
             public_followup: None,
+            allow_availability: None,
         };
 
         assert_eq!(config, expected);
@@ -439,6 +443,7 @@ mod tests {
             }],
             log_level: None,
             public_followup: None,
+            allow_availability: None,
         };
 
         assert_eq!(config, expected);
@@ -568,5 +573,32 @@ mod tests {
             out = out.replace(from, to);
         }
         out
+    }
+
+    #[test]
+    fn allow_availability_defaults_to_absent() {
+        let config: Config = toml::from_str(
+            r#"
+           discord_token = "abc123"
+           backends = []
+        "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.allow_availability, None);
+    }
+
+    #[test]
+    fn allow_availability_can_be_switched_on() {
+        let config: Config = toml::from_str(
+            r#"
+           discord_token = "abc123"
+           allow_availability = true
+           backends = []
+        "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.allow_availability, Some(true));
     }
 }

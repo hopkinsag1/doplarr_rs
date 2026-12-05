@@ -14,6 +14,8 @@ A Discord bot for requesting media through \*arr backends, written in Rust.
 
 Each backend you configure creates a `/request <media>` slash command — e.g. `/request movie` and `/request series`.
 
+Optionally, `/available <media>` answers "is this in the library?" without requesting anything. See [Checking availability](#checking-availability).
+
 ## Screenshots
 
 <p align="center">
@@ -91,6 +93,17 @@ anime, and pointing several commands at one instance — see the annotated
 >   `api_key = "${RADARR_API_KEY}"`.
 > - **Coming from the Clojure Doplarr?** Your old environment variables still
 >   work with no config file at all — see **[MIGRATING.md](MIGRATING.md)**.
+
+### Checking availability
+
+Set `allow_availability = true` at the top level of `config.toml` to add an `/available <media>` command next to `/request`. It exists for Radarr and Sonarr backends, so with `media = "movie"` and `media = "series"` you get `/available movie` and `/available series`. It is off by default, and without the setting the bot registers exactly the commands it always did.
+
+It searches the same way `/request` does and shows the same result dropdown. After the user picks a title, the bot replies privately (only the user sees it) with one of these:
+
+- **Movies:** in the library with its quality, downloading with its progress, wanted but not downloaded yet, or not in the library.
+- **Series:** the same states, plus a season line such as `S1 complete, S2 5/10, S3 not monitored`. Specials are left out unless `allow_specials` is on for that Sonarr backend.
+
+The reply never includes file paths, root folders, sizes, release groups, indexer or download client names, or the download queue's error text. There is no Request button, and each user can run `/available` once every 10 seconds.
 
 ### Using Seerr
 
