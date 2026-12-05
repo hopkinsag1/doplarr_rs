@@ -1201,7 +1201,7 @@ mod tests {
             download_id: Some(Some("ExampleGroup".to_string())),
             ..queue_item()
         };
-        let a = availability_from(&library_movie(), &[item.clone()]);
+        let a = availability_from(&library_movie(), std::slice::from_ref(&item));
         assert_eq!(a.state, AvailabilityState::Downloading);
         let shown = format!("{} {}", a.headline, a.detail.unwrap_or_default());
         for secret in secrets {
