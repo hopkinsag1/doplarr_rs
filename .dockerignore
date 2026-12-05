@@ -1,0 +1,8 @@
+target
+.git
+.github
+.direnv
+result
+config.toml
+screenshots
+logos

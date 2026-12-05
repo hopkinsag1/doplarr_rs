@@ -1,3 +1,5 @@
+> **Personal fork.** This is a personal fork of [activexray/doplarr_rs](https://github.com/activexray/doplarr_rs), used to build and try changes for one home server. It is not the official project and makes no releases. For the real Doplarr, its releases, documentation and support, go to the original repository.
+
 <p align="center">
   <img src="logos/logo-with-text.svg" alt="Doplarr" width="480">
 </p>
